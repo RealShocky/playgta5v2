@@ -397,6 +397,8 @@ def _load_access_code(base_dir):
 RELAY = None
 
 class Handler(SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
