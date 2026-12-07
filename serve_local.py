@@ -395,6 +395,56 @@ def _load_access_code(base_dir):
     return code
 
 RELAY = None
+USERDATA_ROOT = None
+
+_USERDATA_PROFILE = re.compile(r'^[0-9a-f]{32}$')
+_USERDATA_B64URL = re.compile(r'^[A-Za-z0-9_-]+$')
+_USERDATA_FORBIDDEN = re.compile(r'[<>:"|?*\x00-\x1f]|^\.|\. |^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', re.IGNORECASE)
+
+def _userdata_root():
+    global USERDATA_ROOT
+    if USERDATA_ROOT is None:
+        USERDATA_ROOT = Path(__file__).resolve().parent / 'userdata-store'
+    return USERDATA_ROOT
+
+def _userdata_dir(profile):
+    if not _USERDATA_PROFILE.match(profile or ''):
+        return None
+    directory = _userdata_root() / profile
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+def _userdata_safe_name(name):
+    if not name or len(name) > 128 or not _USERDATA_B64URL.match(name):
+        return None
+    return name
+
+def _userdata_mtimes(directory):
+    mtimes = {}
+    for entry in directory.glob('*.bin'):
+        name = entry.stem
+        try:
+            mtimes[name] = entry.stat().st_mtime_ns
+        except OSError:
+            pass
+    return mtimes
+
+def _userdata_tombstone_dir(profile):
+    directory = _userdata_root() / profile / 'tombstones'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+def _userdata_write_tombstone(directory, name, mtime_ns):
+    (directory / (name + '.del')).write_text(str(mtime_ns))
+
+def _userdata_read_tombstones(directory):
+    tombstones = {}
+    for entry in directory.glob('*.del'):
+        try:
+            tombstones[entry.stem] = int(entry.read_text())
+        except (OSError, ValueError):
+            pass
+    return tombstones
 
 class Handler(SimpleHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -511,7 +561,134 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == '/userdata/' or path.startswith('/userdata/'):
+            self.handle_userdata_get(path[len('/userdata/'):])
+            return
         super().do_GET()
+
+    def handle_userdata_get(self, rest):
+        """GET /userdata/<profile> -> manifest; GET /userdata/<profile>/<file> -> raw save bytes."""
+        profile = rest.split('/')[0]
+        if not _USERDATA_PROFILE.match(profile):
+            self.send_error(400, 'Invalid save profile')
+            return
+        directory = _userdata_dir(profile)
+        if directory is None:
+            self.send_error(400, 'Invalid save profile')
+            return
+        if '/' not in rest:
+            # Manifest: {files:[{path,mtime,data}], tombstones:[{path,mtime}]} —
+            # the client's restore() decodes r.data inline and never does per-file GETs.
+            files = []
+            total = 0
+            for name, mtime_ns in _userdata_mtimes(directory).items():
+                file = directory / (name + '.bin')
+                data = file.read_bytes()
+                total += len(data)
+                files.append({'path': '/' + name, 'mtime': mtime_ns // 1000000,
+                              'data': base64.b64encode(data).decode('ascii')})
+            tombstones = []
+            for name, mtime_ns in _userdata_read_tombstones(directory / 'tombstones').items():
+                tombstones.append({'path': '/' + name, 'mtime': mtime_ns // 1000000})
+            body = json.dumps({'formatVersion': 1, 'files': files, 'tombstones': tombstones, 'totalBytes': total}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        name = _userdata_safe_name(rest.split('/', 1)[1])
+        if name is None:
+            self.send_error(400, 'Invalid save file name')
+            return
+        file = directory / (name + '.bin')
+        if not file.is_file():
+            self.send_error(404, 'Save file not found')
+            return
+        data = file.read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('X-Userdata-Mtime', str(file.stat().st_mtime_ns // 1000000))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_PUT(self):
+        path = urlsplit(self.path).path
+        if not path.startswith('/userdata/'):
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            self.send_error(400, 'Invalid Content-Length')
+            return
+        if not 0 <= length <= 32 * 1024 * 1024:
+            self.send_error(413, 'Save file exceeds 32 MiB')
+            return
+        try:
+            mtime = int(self.headers.get('X-Userdata-Mtime', '0'))
+        except ValueError:
+            mtime = 0
+        body = self.rfile.read(length)
+        rest = path[len('/userdata/'):]
+        parts = rest.split('/')
+        if len(parts) != 2:
+            self.send_error(400, 'Expected /userdata/<profile>/<file>')
+            return
+        if not _USERDATA_PROFILE.match(parts[0]):
+            self.send_error(400, 'Invalid save profile')
+            return
+        name = _userdata_safe_name(parts[1])
+        if name is None:
+            self.send_error(400, 'Invalid save file name')
+            return
+        directory = _userdata_dir(parts[0])
+        file = directory / (name + '.bin')
+        tmp = file.with_suffix('.bin.tmp')
+        tmp.write_bytes(body)
+        tmp.replace(file)
+        # A fresh write supersedes any tombstone for the same path.
+        tombstone = _userdata_tombstone_dir(parts[0]) / (name + '.del')
+        if tombstone.exists():
+            tombstone.unlink()
+        self.send_response(204)
+        self.send_header('X-Userdata-Mtime', str(mtime or file.stat().st_mtime_ns // 1000000))
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_DELETE(self):
+        path = urlsplit(self.path).path
+        if not path.startswith('/userdata/'):
+            self.send_error(404)
+            return
+        try:
+            mtime = int(self.headers.get('X-Userdata-Mtime', '0'))
+        except ValueError:
+            mtime = 0
+        rest = path[len('/userdata/'):]
+        parts = rest.split('/')
+        if len(parts) != 2:
+            self.send_error(400, 'Expected /userdata/<profile>/<file>')
+            return
+        if not _USERDATA_PROFILE.match(parts[0]):
+            self.send_error(400, 'Invalid save profile')
+            return
+        name = _userdata_safe_name(parts[1])
+        if name is None:
+            self.send_error(400, 'Invalid save file name')
+            return
+        directory = _userdata_dir(parts[0])
+        file = directory / (name + '.bin')
+        existed = file.is_file()
+        if existed:
+            file.unlink()
+        _userdata_write_tombstone(_userdata_tombstone_dir(parts[0]), name, mtime or int(time.time() * 1000))
+        self.send_response(204)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def handle_relay(self):
         key = self.headers.get('Sec-WebSocket-Key', '')
